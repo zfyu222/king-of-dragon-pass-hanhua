@@ -144,6 +144,7 @@ DWORD WINAPI InstallEarlyBreakpoints(void*);
 void EnsureRuntimeHooksFromGameThread();
 
 using AdvisorTextType = int*(__thiscall*)(void*, const char*, int);
+using BaseControllerCtorType = void*(__thiscall*)(void*);
 using CaptionPrepareType =
     int(__thiscall*)(void*, int, int*, char);
 using CaptionDrawType = int(__thiscall*)(void*, int);
@@ -163,6 +164,7 @@ using FontSerialiseType = short(__thiscall*)(void*);
 using FontPrepareStringType =
     void(__cdecl*)(int, const char*, unsigned int);
 AdvisorTextType g_originalAdvisorText = nullptr;
+BaseControllerCtorType g_originalBaseControllerCtor = nullptr;
 CaptionPrepareType g_originalCaptionPrepare = nullptr;
 CaptionDrawType g_originalCaptionDraw = nullptr;
 PrimitiveQueueType g_originalPrimitiveQueue = nullptr;
@@ -180,8 +182,10 @@ FontPrepareStringType g_originalFontPrepareString = nullptr;
 void* g_originalFontFinalizeTail = nullptr;
 unsigned char* g_runtimeImageBase = nullptr;
 LONG g_fontOverrideLogCount = 0;
+SRWLOCK g_hookInstallLock = SRWLOCK_INIT;
 thread_local int g_captionVisibilityProbeDepth = 0;
 thread_local bool g_captionVisibilityAccepted = false;
+thread_local int g_inNativeCaptionPrepare = 0;
 
 std::wstring ToLowerPath(const wchar_t* path) {
     std::wstring result(path ? path : L"");
@@ -382,47 +386,8 @@ BOOL WINAPI HookWriteFile(
     DWORD bytesToWrite,
     LPDWORD bytesWritten,
     LPOVERLAPPED overlapped) {
-    if (file != g_temporaryS86WriteHandle || !buffer || bytesToWrite == 0 ||
-        overlapped) {
-        return g_originalWriteFile(
-            file, buffer, bytesToWrite, bytesWritten, overlapped);
-    }
-    LARGE_INTEGER zero = {};
-    LARGE_INTEGER position = {};
-    if (!SetFilePointerEx(file, zero, &position, FILE_CURRENT)) {
-        return g_originalWriteFile(
-            file, buffer, bytesToWrite, bytesWritten, overlapped);
-    }
-    static const DWORD offsets[] = {
-        0x9227A, 0x10A870, 0x160830, 0x160950,
-    };
-    std::vector<unsigned char> patched;
-    for (DWORD offset : offsets) {
-        if (offset < static_cast<ULONGLONG>(position.QuadPart) ||
-            offset >= static_cast<ULONGLONG>(position.QuadPart) + bytesToWrite) {
-            continue;
-        }
-        if (patched.empty()) {
-            const auto* source = static_cast<const unsigned char*>(buffer);
-            patched.assign(source, source + bytesToWrite);
-        }
-        const size_t index =
-            static_cast<size_t>(offset - position.QuadPart);
-        if (patched[index] == 0x55) {
-            patched[index] = 0xCC;
-            InterlockedIncrement(&g_s86ProbeBytesPatched);
-        }
-    }
-    const void* output = patched.empty() ? buffer : patched.data();
-    const BOOL result = g_originalWriteFile(
-        file, output, bytesToWrite, bytesWritten, overlapped);
-    if (InterlockedCompareExchange(&g_s86ProbeBytesPatched, 0, 0) == 4) {
-        static LONG logged = 0;
-        if (InterlockedCompareExchange(&logged, 1, 0) == 0) {
-            WriteLog(L"patched four breakpoint probes while creating the temporary s86");
-        }
-    }
-    return result;
+    return g_originalWriteFile(
+        file, buffer, bytesToWrite, bytesWritten, overlapped);
 }
 
 BOOL WINAPI HookReadFile(
@@ -546,11 +511,10 @@ void WriteLog(const wchar_t* message) {
     if (!g_originalCreateFileW || !message) {
         return;
     }
-    wchar_t logPath[MAX_PATH] = {};
-    _snwprintf_s(
-        logPath, _countof(logPath), _TRUNCATE, L"%s\\KoDPCNHook.log", g_hookDirectory);
+    std::wstring logPath(g_hookDirectory);
+    logPath += L"\\KoDPCNHook.log";
     HANDLE file = g_originalCreateFileW(
-        logPath,
+        logPath.c_str(),
         FILE_APPEND_DATA,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr,
@@ -563,26 +527,34 @@ void WriteLog(const wchar_t* message) {
 
     SYSTEMTIME time = {};
     GetLocalTime(&time);
-    wchar_t line[2048] = {};
+    wchar_t stamp[40] = {};
     _snwprintf_s(
-        line,
-        _countof(line),
+        stamp,
+        _countof(stamp),
         _TRUNCATE,
-        L"[%04u-%02u-%02u %02u:%02u:%02u] %s\r\n",
+        L"[%04u-%02u-%02u %02u:%02u:%02u] ",
         time.wYear,
         time.wMonth,
         time.wDay,
         time.wHour,
         time.wMinute,
-        time.wSecond,
-        message);
-    const int needed =
-        WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
-    if (needed > 1) {
+        time.wSecond);
+    std::wstring line(stamp);
+    line += message;
+    line += L"\r\n";
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0, line.c_str(), static_cast<int>(line.size()), nullptr, 0, nullptr, nullptr);
+    if (needed > 0) {
         std::string utf8(static_cast<size_t>(needed), '\0');
         WideCharToMultiByte(
-            CP_UTF8, 0, line, -1, utf8.data(), needed, nullptr, nullptr);
-        utf8.resize(static_cast<size_t>(needed - 1));
+            CP_UTF8,
+            0,
+            line.c_str(),
+            static_cast<int>(line.size()),
+            utf8.data(),
+            needed,
+            nullptr,
+            nullptr);
         DWORD written = 0;
         WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
     }
@@ -1051,6 +1023,9 @@ bool LoadTranslations() {
         }()),
         static_cast<unsigned>(knownForAliases.size()));
     WriteLog(message);
+    if (!g_translations.empty()) {
+        InterlockedExchange(&g_translationsReady, 1);
+    }
     return !g_translations.empty();
 }
 
@@ -1177,7 +1152,7 @@ bool TranslateKnownComposite(const std::string& source, std::string* translated)
     std::vector<std::string> parts;
     auto walk = [&](auto&& self, size_t pos, size_t depth) -> bool {
         if (pos == source.size()) return true;
-        if (depth > 256) return false; // bound the x86 game thread's stack use
+        if (depth > 96) return false; // bound the x86 game thread's 128KB stack use
         if (failed[pos]) return false;
         auto append = [&](size_t length, const std::string& value) {
             if (!length) return false;
@@ -2199,7 +2174,9 @@ void __stdcall PrepareExternalFont(void* font) {
     void* replacementFont = replacementFontMemory;
     if (replacementFont) {
         std::memset(replacementFont, 0, 120);
-        std::memcpy(replacementFont, sourceFontBytes, 16);
+        // Copy only the vtable pointer; leave CIwManaged::m_DebugName (+0x08)
+        // and flags (+0x0C) zeroed to avoid aliasing sourceFont heap memory.
+        std::memcpy(replacementFont, sourceFontBytes, sizeof(void*));
         initialiseContainer32(
             static_cast<unsigned char*>(replacementFont) + 32, 0);
         initialiseContainer68(
@@ -2273,7 +2250,8 @@ void __stdcall PrepareExternalFont(void* font) {
 
 void __cdecl HookFontPrepareString(
     int preparedData, const char* source, unsigned int length) {
-    if (!g_originalFontPrepareString || !source || !*source) {
+    if (!g_originalFontPrepareString || !source || !*source ||
+        g_inNativeCaptionPrepare > 0) {
         if (g_originalFontPrepareString) {
             g_originalFontPrepareString(preparedData, source, length);
         }
@@ -2394,10 +2372,19 @@ bool PrepareNativeTranslatedCaption(
     const std::string nativeText(translated);
     LogTranslationHit(original.c_str(), nativeText.c_str());
     g_setPropertyString(bytes + 4, nativeText.c_str());
+    ++g_inNativeCaptionPrepare;
     const int result = g_originalCaptionPrepare(
         drawable, preparedData, size, oneLine);
+    --g_inNativeCaptionPrepare;
     g_setPropertyString(bytes + 4, original.c_str());
-    g_nativePreparedCaptions[drawable] = original;
+    const int drawablePreparedData = static_cast<int>(
+        reinterpret_cast<uintptr_t>(bytes + 36));
+    if (preparedData == drawablePreparedData) {
+        if (g_nativePreparedCaptions.size() > 8192) {
+            g_nativePreparedCaptions.clear();
+        }
+        g_nativePreparedCaptions[drawable] = original;
+    }
     if (nativeResult) {
         *nativeResult = result;
     }
@@ -2499,8 +2486,7 @@ int __fastcall HookCaptionDraw(
             static_cast<int>(
                 reinterpret_cast<uintptr_t>(bytes + 36)),
             size,
-            std::strchr(source, '\n') == nullptr &&
-                std::strchr(source, '\r') == nullptr);
+            0);
     }
     return g_originalCaptionDraw(self, drawContext);
 }
@@ -2840,8 +2826,24 @@ int __fastcall HookPropertySerialise(void* self, void*) {
     return result;
 }
 
+void* __fastcall HookBaseControllerCtor(void* self, void*) {
+    void* const result = g_originalBaseControllerCtor(self);
+    if (self) {
+        // BaseController::BaseController() (RVA 0xF8420) leaves +0x104
+        // (CIwUIImage*) uninitialized; CultureController leaves it unset,
+        // causing LoadMyth() (0x17BC5B) to call CIwUIImage::SetTexture on
+        // recycled/dangling heap memory (crashes at 0x93D08 / 0xF1B56).
+        *reinterpret_cast<void**>(
+            static_cast<unsigned char*>(self) + 0x104) = nullptr;
+    }
+    return result;
+}
+
 void* InstallInlineHook(
-    unsigned char* target, void* detour, size_t stolenLength) {
+    unsigned char* target,
+    void* detour,
+    size_t stolenLength,
+    void** outTrampoline = nullptr) {
     if (stolenLength < 5) {
         return nullptr;
     }
@@ -2866,6 +2868,12 @@ void* InstallInlineHook(
     *reinterpret_cast<DWORD*>(trampoline + stolenLength + 1) =
         static_cast<DWORD>(
             target + stolenLength - (trampoline + stolenLength + 5));
+    FlushInstructionCache(
+        GetCurrentProcess(), trampoline, stolenLength + 5);
+    if (outTrampoline) {
+        *outTrampoline = trampoline;
+        MemoryBarrier();
+    }
 
     DWORD oldProtect = 0;
     if (!VirtualProtect(target, stolenLength, PAGE_EXECUTE_READWRITE, &oldProtect)) {
@@ -2909,6 +2917,9 @@ void* InstallInlineHook(
             return trampoline;
         }
         const DWORD writeError = GetLastError();
+        if (outTrampoline) {
+            *outTrampoline = nullptr;
+        }
         VirtualFree(trampoline, 0, MEM_RELEASE);
         wchar_t message[200] = {};
         _snwprintf_s(
@@ -3017,6 +3028,10 @@ bool InstallPropertySerialiseVtableHook(unsigned char* base) {
         return false;
     }
 
+    g_originalPropertySerialise =
+        reinterpret_cast<PropertySerialiseType>(current);
+    MemoryBarrier();
+
     DWORD oldProtect = 0;
     bool written = false;
     if (VirtualProtect(
@@ -3038,11 +3053,10 @@ bool InstallPropertySerialiseVtableHook(unsigned char* base) {
                   bytesWritten == sizeof(detour);
     }
     if (!written) {
+        g_originalPropertySerialise = nullptr;
         WriteLog(L"failed to patch caption property serialise vtable");
         return false;
     }
-    g_originalPropertySerialise =
-        reinterpret_cast<PropertySerialiseType>(current);
     FlushInstructionCache(GetCurrentProcess(), slot, sizeof(*slot));
     WriteLog(L"installed caption property serialise vtable hook");
     return true;
@@ -3094,7 +3108,15 @@ bool MatchRemote(
 
 void TryInstallFinalRuntimeHooks(
     unsigned char* protectedAddress, size_t protectedBytes) {
+    if (InterlockedCompareExchange(&g_translationsReady, 0, 0) != 1) {
+        return;
+    }
     if (InterlockedCompareExchange(&g_runtimeHooksInstalled, 0, 0) == 1) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_hookInstallLock);
+    if (InterlockedCompareExchange(&g_runtimeHooksInstalled, 0, 0) == 1) {
+        ReleaseSRWLockExclusive(&g_hookInstallLock);
         return;
     }
     static const unsigned char captionPattern[] = {
@@ -3115,12 +3137,17 @@ void TryInstallFinalRuntimeHooks(
     }
     unsigned char* base = g_candidateRuntimeBase;
     if (!base) {
+        ReleaseSRWLockExclusive(&g_hookInstallLock);
         return;
     }
     static const unsigned char advisorPattern[] = {
         0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0, 0, 0, 0,
         0x64, 0xA1, 0, 0, 0, 0, 0x50, 0x83, 0xEC, 0x14,
         0x53, 0x56, 0x57,
+    };
+    static const unsigned char baseControllerCtorPattern[] = {
+        0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0, 0, 0, 0,
+        0x64, 0xA1, 0, 0, 0, 0, 0x50,
     };
     static const unsigned char builderStartPattern[] = {
         0x55, 0x8B, 0xEC, 0x56, 0x57, 0x8B, 0xF9, 0x8B,
@@ -3161,6 +3188,9 @@ void TryInstallFinalRuntimeHooks(
             base + 0xB49F1,
             sizeof(primitiveQueuePattern)) ||
         !IsReadableCode(base + 0x947DC, sizeof(captionPreparePattern)) ||
+        !IsReadableCode(
+            base + 0xF8420,
+            sizeof(baseControllerCtorPattern)) ||
         !IsReadableCode(base + 0x101750, sizeof(propertyStringPattern)) ||
         !IsReadableCode(base + 0x10B470, sizeof(advisorPattern)) ||
         !IsReadableCode(base + 0x161430, sizeof(builderStartPattern)) ||
@@ -3182,6 +3212,10 @@ void TryInstallFinalRuntimeHooks(
         !MatchMasked(
             base + 0x947DC, captionPreparePattern, "xxxxx") ||
         !MatchMasked(
+            base + 0xF8420,
+            baseControllerCtorPattern,
+            "xxxxxx????xx????x") ||
+        !MatchMasked(
             base + 0x101750, propertyStringPattern, "xxxxxx") ||
         !MatchMasked(
             base + 0x10B470, advisorPattern, "xxxxxx????xx????xxxxxxx") ||
@@ -3189,9 +3223,11 @@ void TryInstallFinalRuntimeHooks(
             base + 0x161430, builderStartPattern, "xxxxxxxxxxxxxxxx") ||
         !MatchMasked(
             base + 0x161550, builderAppendPattern, "xxxxxxxxxxxxxxxx")) {
+        ReleaseSRWLockExclusive(&g_hookInstallLock);
         return;
     }
     if (InterlockedCompareExchange(&g_runtimeHooksInstalled, -1, 0) != 0) {
+        ReleaseSRWLockExclusive(&g_hookInstallLock);
         return;
     }
     g_runtimeImageBase = base;
@@ -3201,48 +3237,73 @@ void TryInstallFinalRuntimeHooks(
         reinterpret_cast<HashStringType>(base + 0x13F9A)("caption");
     const bool propertySerialiseInstalled =
         InstallPropertySerialiseVtableHook(base);
-    g_originalCaptionPrepare =
-        reinterpret_cast<CaptionPrepareType>(
-            InstallInlineHook(base + 0x947DC, &HookCaptionPrepare, 5));
-    g_originalCaptionDraw =
-        reinterpret_cast<CaptionDrawType>(
-            InstallInlineHook(base + 0x946CC, &HookCaptionDraw, 5));
-    g_originalFontPrepareString =
-        reinterpret_cast<FontPrepareStringType>(
-            InstallInlineHook(
-                base + 0x6D622,
-                &HookFontPrepareString,
-                10));
-    g_originalPrimitiveQueue =
-        reinterpret_cast<PrimitiveQueueType>(
-            InstallInlineHook(
-                base + 0xB49F1,
-                &HookPrimitiveQueue,
-                6));
-    g_originalLabelFactory =
-        reinterpret_cast<UIFactoryType>(
-            InstallInlineHook(base + 0x92AF0, &HookLabelFactory, 5));
-    g_originalButtonFactory =
-        reinterpret_cast<UIFactoryType>(
-            InstallInlineHook(base + 0x931D8, &HookButtonFactory, 5));
-    g_originalPropertyString = reinterpret_cast<PropertyStringType>(
-        InstallInlineHook(base + 0x101750, &HookPropertyString, 5));
-    g_originalAdvisorText = reinterpret_cast<AdvisorTextType>(
-        InstallInlineHook(base + 0x10B470, &HookAdvisorText, 5));
-    g_originalBuilderStart = reinterpret_cast<TextBuilderType>(
-        InstallInlineHook(base + 0x161430, &HookBuilderStart, 5));
-    g_originalBuilderAppend = reinterpret_cast<TextBuilderType>(
-        InstallInlineHook(base + 0x161550, &HookBuilderAppend, 6));
+    InstallInlineHook(
+        base + 0x947DC,
+        &HookCaptionPrepare,
+        5,
+        reinterpret_cast<void**>(&g_originalCaptionPrepare));
+    InstallInlineHook(
+        base + 0x946CC,
+        &HookCaptionDraw,
+        5,
+        reinterpret_cast<void**>(&g_originalCaptionDraw));
+    InstallInlineHook(
+        base + 0x6D622,
+        &HookFontPrepareString,
+        10,
+        reinterpret_cast<void**>(&g_originalFontPrepareString));
+    InstallInlineHook(
+        base + 0xB49F1,
+        &HookPrimitiveQueue,
+        6,
+        reinterpret_cast<void**>(&g_originalPrimitiveQueue));
+    InstallInlineHook(
+        base + 0x92AF0,
+        &HookLabelFactory,
+        5,
+        reinterpret_cast<void**>(&g_originalLabelFactory));
+    InstallInlineHook(
+        base + 0x931D8,
+        &HookButtonFactory,
+        5,
+        reinterpret_cast<void**>(&g_originalButtonFactory));
+    InstallInlineHook(
+        base + 0xF8420,
+        &HookBaseControllerCtor,
+        5,
+        reinterpret_cast<void**>(&g_originalBaseControllerCtor));
+    InstallInlineHook(
+        base + 0x101750,
+        &HookPropertyString,
+        5,
+        reinterpret_cast<void**>(&g_originalPropertyString));
+    InstallInlineHook(
+        base + 0x10B470,
+        &HookAdvisorText,
+        5,
+        reinterpret_cast<void**>(&g_originalAdvisorText));
+    InstallInlineHook(
+        base + 0x161430,
+        &HookBuilderStart,
+        5,
+        reinterpret_cast<void**>(&g_originalBuilderStart));
+    InstallInlineHook(
+        base + 0x161550,
+        &HookBuilderAppend,
+        6,
+        reinterpret_cast<void**>(&g_originalBuilderAppend));
     const bool installed =
         propertySerialiseInstalled &&
         g_originalCaptionPrepare && g_originalCaptionDraw &&
         g_originalFontPrepareString &&
         g_originalPrimitiveQueue &&
         g_originalLabelFactory && g_originalButtonFactory &&
+        g_originalBaseControllerCtor &&
         g_originalPropertyString &&
         g_originalAdvisorText &&
         g_originalBuilderStart && g_originalBuilderAppend;
     InterlockedExchange(&g_runtimeHooksInstalled, installed ? 1 : 0);
+    ReleaseSRWLockExclusive(&g_hookInstallLock);
     wchar_t message[200] = {};
     _snwprintf_s(
         message,
@@ -3598,10 +3659,7 @@ LONG WINAPI HandleTextBreakpoint(EXCEPTION_POINTERS* exception) {
     }
     auto* address = static_cast<unsigned char*>(
         exception->ExceptionRecord->ExceptionAddress);
-    MEMORY_BASIC_INFORMATION memory = {};
-    if (VirtualQuery(address, &memory, sizeof(memory)) != sizeof(memory) ||
-        memory.State != MEM_COMMIT ||
-        (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+    if (!IsReadableCode(address, 16)) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
@@ -3722,22 +3780,26 @@ unsigned char* FindRuntimeImageBase() {
 }
 
 void EnsureRuntimeHooksFromGameThread() {
-    static DWORD lastCheck = 0;
-    const DWORD now = GetTickCount();
-    if (now - lastCheck < 100) {
+    if (InterlockedCompareExchange(&g_translationsReady, 0, 0) != 1) {
         return;
     }
-    lastCheck = now;
+    static LONG lastCheck = 0;
+    const LONG now = static_cast<LONG>(GetTickCount());
+    const LONG previous = InterlockedCompareExchange(&lastCheck, 0, 0);
+    if (static_cast<DWORD>(now - previous) < 100) {
+        return;
+    }
+    if (InterlockedCompareExchange(&lastCheck, now, previous) != previous) {
+        return;
+    }
     unsigned char* base = g_candidateRuntimeBase;
-    if (!base) {
+    if (!base &&
+        InterlockedCompareExchange(&g_runtimeHooksInstalled, 0, 0) == 0) {
         base = FindRuntimeImageBase();
     }
     if (base &&
-        (base != g_candidateRuntimeBase ||
-         InterlockedCompareExchange(
-             &g_runtimeHooksInstalled, 0, 0) != 1)) {
+        InterlockedCompareExchange(&g_runtimeHooksInstalled, 0, 0) == 0) {
         g_candidateRuntimeBase = base;
-        InterlockedExchange(&g_runtimeHooksInstalled, 0);
         TryInstallFinalRuntimeHooks(nullptr, 0);
     }
     unsigned char* current = g_candidateRuntimeBase;
@@ -3750,11 +3812,13 @@ void EnsureRuntimeHooksFromGameThread() {
             void* detour;
             size_t stolenLength;
         } hooks[] = {
+            {0x6D622, &HookFontPrepareString, 10},
             {0x92AF0, &HookLabelFactory, 5},
             {0x931D8, &HookButtonFactory, 5},
             {0x946CC, &HookCaptionDraw, 5},
             {0xB49F1, &HookPrimitiveQueue, 6},
             {0x947DC, &HookCaptionPrepare, 5},
+            {0xF8420, &HookBaseControllerCtor, 5},
             {0x101750, &HookPropertyString, 5},
             {0x10B470, &HookAdvisorText, 5},
             {0x161430, &HookBuilderStart, 5},
@@ -3889,8 +3953,12 @@ DWORD WINAPI InstallGameHooks(void*) {
     InterlockedExchange(&g_translationsReady, 1);
     WriteLog(L"runtime translation worker ready");
     WriteLog(L"native caption hook mode enabled; overlay disabled");
+    EnsureRuntimeHooksFromGameThread();
     unsigned char* runtimeBase = nullptr;
     for (int attempt = 0; attempt < 240 && !runtimeBase; ++attempt) {
+        if (InterlockedCompareExchange(&g_runtimeHooksInstalled, 0, 0) == 1) {
+            return 0;
+        }
         if (g_earlyTargetThreadId != 0 &&
             InterlockedCompareExchange(
                 &g_earlyBreakpointsApplied, 0, 0) == 0) {
@@ -3900,6 +3968,9 @@ DWORD WINAPI InstallGameHooks(void*) {
         if (!runtimeBase) {
             Sleep(50);
         }
+    }
+    if (InterlockedCompareExchange(&g_runtimeHooksInstalled, 0, 0) == 1) {
+        return 0;
     }
     if (runtimeBase) {
         g_candidateRuntimeBase = runtimeBase;
@@ -4300,7 +4371,9 @@ extern "C" __declspec(dllexport) DWORD WINAPI KoDPCNRefresh(void*) {
         WriteLog(L"external watchdog refresh");
     }
     EnsureRuntimeHooksFromGameThread();
-    return 0;
+    return InterlockedCompareExchange(&g_runtimeHooksInstalled, 0, 0) == 1
+               ? 1u
+               : 0u;
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {

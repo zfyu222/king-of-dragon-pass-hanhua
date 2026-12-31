@@ -41,12 +41,12 @@ def main():
     tree=api('repos/'+repo+'/git/trees/'+branch+'?recursive=1')
     if tree['truncated']:raise ValueError('Cannot verify a truncated public repository tree')
     names={entry['path'] for entry in tree['tree']}
-    checked_paths=('README.md','hook/build_runtime_payload.py','hook/src/hook.cpp','ReleaseConfig/build_v14.py',
+    checked_paths=('README.md','hook/build_runtime_payload.py','hook/src/hook.cpp','hook/src/launcher.cpp','ReleaseConfig/build_v15.py',
                    'king-of-dragon-pass_text_translated.csv','king-of-dragon-pass_text_catalog.tsv','Dispatch/Artwork/title.jpg')
     if not set(checked_paths)<=names:raise ValueError('A public engineering file is missing')
     readme_file=api(f'repos/{repo}/contents/README.md?ref={branch}')
     readme=base64.b64decode(readme_file['content']).decode('utf-8')
-    if any(name not in readme for name in ('## 开发与构建','hook/build_runtime_payload.py','ReleaseConfig/build_v14.py',
+    if any(name not in readme for name in ('## 开发与构建','hook/build_runtime_payload.py','ReleaseConfig/build_v15.py',
                                            'king-of-dragon-pass_text_catalog.tsv')):
         raise ValueError('The default-branch README does not contain the engineering entry points')
     report=dict(status='published',version=version,chinese_title='龙城之王',release_url=release['html_url'],download_url=asset['browser_download_url'],asset_display_label=asset['label'],sha256=digest.hexdigest(),bytes=count,public_anonymous_download_verified=True,latest_stable=True,previous_release_preserved=True,preserved_tags=previous,artwork_status=artwork['status'],github_asset_name_note='Local ZIP and asset label use the required Chinese title; GitHub asset URL uses an ASCII filename.')

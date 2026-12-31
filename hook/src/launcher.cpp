@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -181,6 +182,7 @@ int RunWatcher(
 
     int consecutiveMisses = 0;
     std::unordered_map<DWORD, DWORD> visibleSince;
+    std::unordered_set<DWORD> hookedProcesses;
     for (;;) {
         const std::vector<DWORD> processIds =
             FindProcessIds(FileNameOf(gameExe));
@@ -216,6 +218,9 @@ int RunWatcher(
                 continue;
             }
             foundInjectedProcess = true;
+            if (hookedProcesses.find(processId) != hookedProcesses.end()) {
+                continue;
+            }
             HANDLE process = OpenProcess(
                 PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
                     PROCESS_VM_OPERATION | PROCESS_VM_READ |
@@ -235,7 +240,13 @@ int RunWatcher(
                     0,
                     nullptr);
                 if (thread) {
-                    WaitForSingleObject(thread, 2000);
+                    if (WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0) {
+                        DWORD exitCode = 0;
+                        if (GetExitCodeThread(thread, &exitCode) &&
+                            exitCode == 1) {
+                            hookedProcesses.insert(processId);
+                        }
+                    }
                     CloseHandle(thread);
                 }
                 CloseHandle(process);

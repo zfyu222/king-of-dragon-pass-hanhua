@@ -1,0 +1,41 @@
+{
+  "version": "1.5",
+  "patch": "龙城之王_子非鱼汉化1.5.zip",
+  "archive_sha256": "bf1a97e7f057ae194dd92b262ed944178574e36697b7be134c503d3f22f526d1",
+  "archive_bytes": 11295528,
+  "manifest_sha256": "ae6b84a47f9a271104e039d51cebeecf55a6d887d6c30116cbc15db71c2c7486",
+  "translation_sha256": "471dbacab3711c3dd7a8e1185352e41fc9ab9c099eb5ca3ede296dfde4cc77e3",
+  "resource_targets": 361,
+  "package_files": 371,
+  "changed_runtime_files": 2,
+  "html_targets": 348,
+  "changed_html_targets": 103,
+  "runtime_offline_probes": 30,
+  "html_markup_assertions_passed": 226,
+  "installation_checks": [
+    "fresh_install",
+    "repeat_install",
+    "fresh_uninstall",
+    "reject_corrupt_payload",
+    "reject_unknown_game_content",
+    "legacy_upgrade",
+    "legacy_repeat",
+    "legacy_uninstall_steam_restore",
+    "previous_stable_install",
+    "previous_stable_upgrade",
+    "previous_stable_launcher_check_only",
+    "previous_stable_uninstall"
+  ],
+  "local_install": {
+    "status": "installed_verified",
+    "package_files": 371,
+    "resource_targets": 361
+  },
+  "release_checks": {
+    "king-of-dragon-pass": "passed",
+    "feedback-20261029": "passed",
+    "opal-complete-20261030": "passed",
+    "runtime-composites-20261030": "passed"
+  },
+  "in_game_validation": "lore_crash_and_links_verified_full_pending"
+}

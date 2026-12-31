@@ -14,6 +14,194 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TAG = re.compile(r'(<(title|h[1-6]|p|li|td|th)\b[^>]*>)([\s\S]*?)(</\2>)', re.I)
+IMG_RE = re.compile(r'<img\b[^>]*>', re.I)
+LINK_RE = re.compile(r'(<a\b[^>]*>)([\s\S]*?)(</a>)', re.I)
+HREF_RE = re.compile(r'\bhref\s*=\s*"([^"]*)"', re.I)
+
+# Exact Chinese anchor text for inline <a href="..."> spans where original English
+# link text appears inside a translated paragraph. Verified against all 226 HTMLs.
+INLINE_LINK_ANCHORS = {
+    "Reorganize button’s functions": ["重组按钮的功能"],
+    "battle tactics notes": ["战斗战术说明"],
+    "moondesignpublications.com": ["moondesignpublications.com"],
+    "a mailing list": ["邮件列表"],
+    "a Facebook page": ["Facebook页面"],
+    "www.pensee.com/dunham/glorantha.html": ["www.pensee.com/dunham/glorantha.html"],
+    "Manual": ["手册"],
+    "myths’ relation to heroquesting": ["神话与英雄探索的关系"],
+    "clan leaders' skills": ["氏族领袖的技能"],
+    "tribe": ["部族中的氏族"],
+    "forming a tribe": ["组建部族"],
+    "winning the game": ["赢得游戏"],
+    "Clan screen": ["氏族界面"],
+    "Questionnaire": ["问卷"],
+    "main god": ["主神"],
+    "potential to be king": ["成为国王的潜力"],
+    "www.a-sharp.com/kodp/": ["www.a-sharp.com/kodp/"],
+    "support@herocraft.com": ["support@herocraft.com"],
+    "Emissary": ["使者"],
+    "Great Darkness": ["大黑暗"],
+    "Death": ["死亡"],
+    "life was good": ["日子本来很好"],
+    "Chaos": ["混沌"],
+    "another story": ["另一个故事"],
+    "rune": ["符文"],
+    "Lightbringers Quest": ["光明使者探索"],
+    "Storm Age": ["风暴时代"],
+    "destroyed everything": ["摧毁了一切"],
+    "Sword": ["名为“死亡”的剑"],
+    "Pharaoh": ["法老"],
+    "Dragonkill": ["屠龙事件"],
+    "Empire of Wyrm's Friends": ["龙友帝国"],
+    "Empire of Wyrm’s Friends": ["龙友帝国"],
+    "sword called Death": ["名为“死亡”的剑"],
+    "most dangerous journey ever": ["有生以来最危险的旅程"],
+}
+
+# Structured icon-list and inline-icon HTML blocks where original markup interleaves
+# <img> tags and <br> line breaks inside a single translated paragraph.
+STRUCTURED_ICON_BLOCKS = {
+    ('KoDp/Text/Runes.html', 'p=7'): (
+        '格洛兰萨由5种元素构成。<br>\n'
+        '<img src="Air.png" width="16" height="15"> 气<br>\n'
+        '<img src="Darkness.png" width="16" height="15"> 黑暗<br>\n'
+        '<img src="Earth.png" width="16" height="15"> 土<br>\n'
+        '<img src="Fire.png" width="16" height="15"> 火<br>\n'
+        '<img src="Water.png" width="16" height="15"> 水'
+    ),
+    ('KoDp/Text/Runes.html', 'p=10'): (
+        '一位神通常被描述为属于某种力量或元素；形态决定这股力量如何显现。<br>\n'
+        '<img src="Beast.png" width="16" height="15"> 兽<br>\n'
+        '<img src="Chaos.png" width="16" height="15"> 混沌<br>\n'
+        '<img src="Dragonewt.png" width="16" height="15"> 龙人<br>\n'
+        '<img src="Man.png" width="16" height="15"> 人<br>\n'
+        '<img src="Plant.png" width="16" height="15"> 植物<br>\n'
+        '<img src="Spirit.png" width="16" height="15"> 灵<br>'
+    ),
+    ('KoDp/Text/Runes.html', 'p=13'): (
+        '<img src="Issaries.png" width="16" height="15"> 沟通<br>\n'
+        '<img src="Law.png" width="16" height="15"> 法'
+    ),
+    ('KoDp/Text/Runes.html', 'p=15'): (
+        '条件显示一位神体现了元素、形态或力量的哪个方面。<br>\n'
+        '<img src="Infinity.png" width="16" height="15"> 无限<br>\n'
+        '<img src="Magic.png" width="16" height="15"> 魔法<br>\n'
+        '<img src="Mastery.png" width="16" height="15"> 掌控<br>\n'
+        '<img src="Moon.png" width="16" height="15"> 月亮'
+    ),
+    ('KoDp/Text/Runes.html', 'p=20'): (
+        '<img src="Death.png" width="16" height="15"> 死亡<br>\n'
+        '<img src="Disorder.png" width="16" height="15"> 失序<br>\n'
+        '<img src="Fate.png" width="16" height="15"> 命运<br>\n'
+        '<img src="Illusion.png" width="16" height="15"> 幻象<br>\n'
+        '<img src="Motion.png" width="16" height="15"> 运动'
+    ),
+    ('KoDp/Text/Runes.html', 'p=21'): (
+        '<img src="Fertility.png" width="16" height="15"> 丰饶<br>\n'
+        '<img src="Harmony.png" width="16" height="15"> 和谐<br>\n'
+        '<img src="Luck.png" width="16" height="15"> 幸运<br>\n'
+        '<img src="Truth.png" width="16" height="15"> 真理<br>\n'
+        '<img src="Stasis.png" width="16" height="15"> 静止'
+    ),
+    ('KoDp/Manual/Magic.html', 'p=4'): (
+        '神祇列表用这些图标表示当前神殿规模：<br>\n'
+        '空白——未建神殿<br>\n'
+        '<img src="ShrineIcon.png" width="10" height="12"> ——神龛<br>\n'
+        '<img src="TempleIcon.png" width="19" height="13"> ——神殿<br>\n'
+        '<img src="GreatTempleIcon.png" width="19" height="13"> ——大神殿<br>\n'
+        '<img src="SacrificeIcon.png" width="13" height="12"> ——火焰表示你在过去一年内献祭过。\n'
+    ),
+    ('KoDp/Manual/Magic~ipad.html', 'p=4'): (
+        '神祇列表用这些图标表示当前神殿规模：<br>\n'
+        '空白——未建神殿<br>\n'
+        '<img src="ShrineIcon.png" width="10" height="12"> ——神龛<br>\n'
+        '<img src="TempleIcon.png" width="19" height="13"> ——神殿<br>\n'
+        '<img src="GreatTempleIcon.png" width="19" height="13"> ——大神殿<br>\n'
+        '<img src="SacrificeIcon.png" width="13" height="12"> ——火焰表示你在过去一年内献祭过。\n'
+    ),
+}
+
+INLINE_IMAGE_INSERTS = {
+    'Advisor.png': '人脸',
+    'MenuButton.png': '“菜单”按钮',
+    'Btn_SceneInfo.png': '在游戏发起的冒险中，',
+    'ToggleMap.png': '点击小图标',
+    'ChiefTorc.png': '领导力颈环',
+    'KingRune.png': '统御符文王冠',
+}
+
+
+def render_html_inner(relative, locator, original_inner, translated_text):
+    key = (relative.as_posix(), locator)
+    if key in STRUCTURED_ICON_BLOCKS:
+        return STRUCTURED_ICON_BLOCKS[key]
+
+    escaped = html.escape(translated_text, quote=True)
+    stripped = original_inner.strip()
+
+    # Case 1: entire inner block is a single <a ...>...</a> (e.g. Manual/toc.html, Info.html).
+    whole_link = re.fullmatch(r'(<a\b[^>]*>)([\s\S]*?)(</a>)', stripped, re.I)
+    if whole_link and stripped.lower().count('<a') == 1:
+        link_open, link_inner, link_close = whole_link.groups()
+        lead_img = re.match(r'^(\s*<img\b[^>]*>(?:\s*<br\s*/?>)*\s*)', link_inner, re.I)
+        trail_img = re.search(r'(\s*<img\b[^>]*>\s*)$', link_inner, re.I)
+        prefix = lead_img.group(1) if lead_img else ''
+        suffix = trail_img.group(1) if trail_img and (not lead_img or trail_img.start() >= lead_img.end()) else ''
+        return f'{link_open}{prefix}{escaped}{suffix}{link_close}'
+
+    # Preserve leading/trailing <img> tags (and optional <br> right after a leading image)
+    # plus any unclosed trailing spacer <p class="p2">... carried inside original_inner.
+    lead_match = re.match(r'^(\s*<img\b[^>]*>(?:\s*<br\s*/?>)?\s*)', original_inner, re.I)
+    lead_markup = lead_match.group(1) if lead_match else ''
+    rem = original_inner[lead_match.end():] if lead_match else original_inner
+
+    spacer_match = re.search(r'(\n<p\b[^>]*>(?:\s|<br\s*/?>)*)$', rem, re.I)
+    trailing_spacer = spacer_match.group(1) if spacer_match else ''
+    if spacer_match:
+        rem = rem[:spacer_match.start()]
+
+    trail_match = re.search(r'(<img\b[^>]*>\s*)$', rem, re.I)
+    trail_markup = trail_match.group(1) if trail_match else ''
+    if trail_match:
+        rem = rem[:trail_match.start()]
+
+    body = escaped
+    # Preserve any remaining inline <img> tags inside the paragraph text.
+    for img_tag in IMG_RE.findall(rem):
+        src_match = re.search(r'\bsrc\s*=\s*"([^"]+)"', img_tag, re.I)
+        if not src_match or src_match.group(1) not in INLINE_IMAGE_INSERTS:
+            raise ValueError(f'Unhandled inline <img> in {key}: {img_tag}')
+        anchor = html.escape(INLINE_IMAGE_INSERTS[src_match.group(1)], quote=True)
+        pos = body.find(anchor)
+        if pos == -1:
+            raise ValueError(f'Missing inline <img> anchor {anchor!r} in {key}')
+        insert_at = pos + len(anchor)
+        body = body[:insert_at] + img_tag + body[insert_at:]
+
+    # Preserve all inline <a href="...">...</a> links in original order.
+    search_from = 0
+    for link_open, link_inner, link_close in LINK_RE.findall(rem):
+        norm_english = normalize(link_inner)
+        candidates = INLINE_LINK_ANCHORS.get(norm_english)
+        if not candidates:
+            raise ValueError(f'Unhandled inline <a> in {key}: {norm_english!r}')
+        matched = None
+        for cand in candidates:
+            cand_esc = html.escape(cand, quote=True)
+            idx = body.find(cand_esc, search_from)
+            if idx == -1:
+                idx = body.find(cand_esc)
+            if idx != -1:
+                matched = (idx, cand_esc)
+                break
+        if matched is None:
+            raise ValueError(f'Missing inline <a> anchor {candidates!r} for {norm_english!r} in {key}')
+        idx, cand_esc = matched
+        replacement = f'{link_open}{cand_esc}{link_close}'
+        body = body[:idx] + replacement + body[idx + len(cand_esc):]
+        search_from = idx + len(replacement)
+
+    return f'{lead_markup}{body}{trail_markup}{trailing_spacer}'
 
 
 def digest(path):
@@ -204,12 +392,20 @@ def build(destination, supplement=None):
                 if normalize(m[3]) != unescape(originals[index]):
                     raise ValueError(f'Original HTML mismatch: {relative}:{locator}')
                 seen.add(locator)
-                return m[1] + html.escape(unescape(translations[index]), quote=True) + m[4]
+                return m[1] + render_html_inner(relative, locator, m[3], unescape(translations[index])) + m[4]
             replace.ordinal = 1
             try:
                 rebuilt = TAG.sub(replace, text)
                 if seen != set(mapping):
                     raise ValueError('HTML catalog locators missing')
+                orig_imgs = IMG_RE.findall(text)
+                new_imgs = IMG_RE.findall(rebuilt)
+                if orig_imgs != new_imgs:
+                    raise ValueError(f'HTML <img> mismatch in {relative}: orig={len(orig_imgs)} new={len(new_imgs)}')
+                orig_hrefs = [HREF_RE.search(m.group(1)).group(1) for m in LINK_RE.finditer(text) if HREF_RE.search(m.group(1))]
+                new_hrefs = [HREF_RE.search(m.group(1)).group(1) for m in LINK_RE.finditer(rebuilt) if HREF_RE.search(m.group(1))]
+                if orig_hrefs != new_hrefs:
+                    raise ValueError(f'HTML <a> href mismatch in {relative}: orig={orig_hrefs} new={new_hrefs}')
             except ValueError:
                 continue
             pages.append((relative, rebuilt, len(seen), str(path), digest(path)))
